@@ -82,9 +82,11 @@ class DiscordClient:
         except Exception as e:
             return {"error": str(e)}
 
-    def get_messages(self, channel_id: str, limit: int = 10) -> list:
+    def get_messages(self, channel_id: str, limit: int = 10, after: str = None) -> list:
         try:
             params = {"limit": limit}
+            if after:
+                params["after"] = after
             r = requests.get(
                 f"{API_BASE}/channels/{channel_id}/messages",
                 headers=self.headers,
@@ -154,6 +156,14 @@ class WebhookNotifier:
             color=0x7289da,
         )
 
+    def notify_huntbot_password(self, channel_id: str):
+        self.send(
+            "🔑 HuntBot Şifre İstiyor",
+            f"Channel `{channel_id}` içinde HuntBot şifre istedi!\n"
+            "HuntBot **duraklatıldı** — şifreyi kendin gir (HUNTBOT sekmesi).",
+            color=0xff0000,
+        )
+
     def notify_funds_low(self, balance: str):
         self.send(
             "💸 Bakiye Düşük",
@@ -209,6 +219,311 @@ def detect_captcha(message_content: str) -> bool:
 
 
 # ════════════════════════════════════════════════
+# HUNTBOT — yanıt ayrıştırma
+# ════════════════════════════════════════════════
+HB_TRAITS = ["efficiency", "duration", "cost", "gain", "exp", "radar"]
+
+HB_DURATION_RE = re.compile(r"(\d+)\s*(d|h|m|s)\b", re.I)
+HB_ESSENCE_RE  = re.compile(r"([\d,]+)\s*(?:<a?:\w+:\d+>\s*)?essence", re.I)
+HB_ANIMALS_RE  = re.compile(r"back with\s*([\d,]+)\s*animals", re.I)
+HB_SPENT_RE    = re.compile(r"spent\s*([\d,]+)", re.I)
+
+# Durumlar
+HB_HUNTING    = "HUNTING"     # HuntBot avda, dönüş süresi biliniyor
+HB_STARTED    = "STARTED"     # Yeni av az önce başlatıldı
+HB_CLAIMED    = "CLAIMED"     # HuntBot hayvanlarla döndü
+HB_PASSWORD   = "PASSWORD"    # Şifre istiyor (manuel çözülmeli)
+HB_NO_FUNDS   = "NO_FUNDS"    # Yetersiz cowoncy
+HB_COOLDOWN   = "COOLDOWN"    # "slow down" vb.
+HB_IDLE       = "IDLE"        # Avda değil (stat embed'i vb.)
+HB_NO_REPLY   = "NO_REPLY"    # OwO cevap vermedi
+
+
+def message_text(m: dict) -> str:
+    """Mesaj içeriği + embed metinlerini tek string olarak döndürür."""
+    parts = [m.get("content", "") or ""]
+    for e in m.get("embeds", []) or []:
+        parts.append(e.get("title", "") or "")
+        parts.append(e.get("description", "") or "")
+        parts.append((e.get("author") or {}).get("name", "") or "")
+        parts.append((e.get("footer") or {}).get("text", "") or "")
+        for fld in e.get("fields", []) or []:
+            parts.append(fld.get("name", "") or "")
+            parts.append(fld.get("value", "") or "")
+    return "\n".join(p for p in parts if p)
+
+
+def _to_int(s: str) -> int:
+    try:
+        return int(s.replace(",", ""))
+    except Exception:
+        return 0
+
+
+def parse_hb_duration(text: str) -> int:
+    """'BACK IN 1H 23M' gibi ifadeden saniye çıkarır. Bulamazsa 0."""
+    low = text.lower()
+    idx = low.find("back in")
+    if idx == -1:
+        return 0
+    seg = low[idx + len("back in"): idx + len("back in") + 40]
+    # "with 30 animals" / satır sonu sonrası kısmı at
+    seg = re.split(r"with|\n|%", seg)[0]
+    mult = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    total = 0
+    for num, unit in HB_DURATION_RE.findall(seg):
+        total += int(num) * mult[unit.lower()]
+    return total
+
+
+def classify_hb_response(text: str) -> dict:
+    """OwO HuntBot cevabını sınıflandırır."""
+    low = text.lower()
+    info = {"state": HB_IDLE, "seconds": 0, "essence": 0, "animals": 0, "spent": 0}
+
+    if "password" in low:
+        info["state"] = HB_PASSWORD
+        return info
+
+    if "back with" in low or "i am back" in low:
+        info["state"] = HB_CLAIMED
+        m = HB_ANIMALS_RE.search(text)
+        if m:
+            info["animals"] = _to_int(m.group(1))
+        m = HB_ESSENCE_RE.search(text)
+        if m:
+            info["essence"] = _to_int(m.group(1))
+        return info
+
+    if "back in" in low:
+        info["seconds"] = parse_hb_duration(text)
+        m = HB_SPENT_RE.search(text)
+        if m:
+            info["spent"] = _to_int(m.group(1))
+            info["state"] = HB_STARTED
+        else:
+            info["state"] = HB_HUNTING
+        return info
+
+    if ("don't have enough" in low or "do not have enough" in low
+            or "not enough" in low or "you don't have" in low):
+        info["state"] = HB_NO_FUNDS
+        return info
+
+    if "slow down" in low or "please wait" in low or "cooldown" in low:
+        info["state"] = HB_COOLDOWN
+        return info
+
+    return info
+
+
+# ════════════════════════════════════════════════
+# HUNTBOT MANAGER (tek thread, zamanlayıcılı)
+# ════════════════════════════════════════════════
+class HuntBotManager:
+    """
+    OwO HuntBot döngüsü:
+      1) 'owo hb'  → durum sorgula
+         - avdaysa: dönüş süresini oku, o kadar bekle
+         - döndüyse: ödülü topla (essence / hayvan), istenirse upgrade et
+      2) 'owo hb <miktar>' → yeni ava gönder, dönüş süresini oku
+      3) Şifre istenirse HuntBot'u duraklat + bildir (şifre otomatik ÇÖZÜLMEZ)
+    HuntBot hesap bazlı olduğu için tek kanalda, tek thread ile çalışır.
+    """
+
+    REPLY_TIMEOUT = 12   # OwO cevabı için max bekleme (sn)
+    POLL_EVERY    = 2
+
+    def __init__(self, app: "OwoTool", channel_id: str):
+        self.app = app
+        self.channel_id = channel_id
+        self.next_at = 0.0
+        self.paused = False          # şifre / manuel duraklatma
+        self.state = "Bekliyor"
+        self.last_essence = 0
+        self._lock = threading.Lock()
+
+    # ─── yardımcılar ─────────────────────────────
+    def _log(self, msg: str, level: str = "INFO"):
+        self.app.logger.log("HUNTBOT", f"[{self.channel_id}] {msg}", level)
+
+    def _set_state(self, txt: str):
+        self.state = txt
+        self.app.after(0, self.app._hb_refresh_ui)
+
+    def _schedule(self, seconds: float, reason: str = ""):
+        jitter = random.uniform(20, 90) if self.app.feat_anti_detect.get() else 10
+        self.next_at = time.time() + max(5, seconds) + jitter
+        when = datetime.fromtimestamp(self.next_at).strftime("%H:%M:%S")
+        self._set_state(f"{reason} — sonraki kontrol {when}" if reason else f"Sonraki kontrol {when}")
+
+    def _channel_blocked(self) -> bool:
+        for c in self.app.ch_cfg.channels:
+            if c["id"] == self.channel_id and c.get("captcha_paused"):
+                return True
+        return False
+
+    def _query(self, cmd: str) -> dict:
+        """Komut gönderir, OwO'nun ilgili cevabını bekler ve sınıflandırır."""
+        res = self.app._send(self.channel_id, cmd) or {}
+        my_msg_id = res.get("id")
+        if not my_msg_id:
+            return {"state": HB_NO_REPLY, "seconds": 0, "text": ""}
+
+        me = self.app.client.me or {}
+        my_id = str(me.get("id", ""))
+        names = [n.lower() for n in (me.get("username"), me.get("global_name")) if n]
+
+        deadline = time.time() + self.REPLY_TIMEOUT
+        while time.time() < deadline and self.app._running:
+            time.sleep(self.POLL_EVERY)
+            msgs = self.app.client.get_messages(self.channel_id, 10, after=my_msg_id)
+            msgs = sorted(msgs, key=lambda m: int(m.get("id", 0)))
+            fallback = None
+            for m in msgs:
+                if m.get("author", {}).get("id") != OWO_BOT_ID:
+                    continue
+                text = message_text(m)
+                if detect_captcha(text) and "password" not in text.lower():
+                    ch = next((c for c in self.app.ch_cfg.channels if c["id"] == self.channel_id), {})
+                    self.app._handle_captcha(self.channel_id, ch, text)
+                    return {"state": HB_NO_REPLY, "seconds": 0, "text": text}
+                ref = (m.get("message_reference") or {}).get("message_id")
+                low = text.lower()
+                mine = (ref == my_msg_id or (my_id and my_id in text)
+                        or any(n in low for n in names))
+                if mine:
+                    info = classify_hb_response(text)
+                    info["text"] = text
+                    return info
+                if fallback is None:
+                    fallback = m
+            if fallback is not None and time.time() + self.POLL_EVERY >= deadline:
+                text = message_text(fallback)
+                info = classify_hb_response(text)
+                info["text"] = text
+                return info
+        return {"state": HB_NO_REPLY, "seconds": 0, "text": ""}
+
+    # ─── ana döngü ───────────────────────────────
+    def run(self):
+        self._log(f"HuntBot yöneticisi başladı (kanal {self.channel_id})")
+        self._set_state("Başlatılıyor...")
+        while self.app._running:
+            if (not self.app.feat_huntbot.get() or self.paused
+                    or self.app._pause_all or self._channel_blocked()
+                    or time.time() < self.next_at):
+                time.sleep(1)
+                continue
+            if not self._lock.acquire(blocking=False):
+                time.sleep(1)
+                continue
+            try:
+                self.cycle()
+            except Exception as e:
+                STATS["error_count"] += 1
+                self._log(f"Hata: {e}", "ERROR")
+                self._schedule(120, "Hata")
+            finally:
+                self._lock.release()
+        self._set_state("Durduruldu")
+
+    def cycle(self):
+        self._set_state("Durum sorgulanıyor (owo hb)...")
+        info = self._query("hb")
+        st = info["state"]
+
+        if st == HB_PASSWORD:
+            return self._on_password()
+        if st in (HB_HUNTING, HB_STARTED):
+            secs = info["seconds"] or 60 * self.app._hb_retry_min()
+            self._log(f"HuntBot hâlâ avda — {self._fmt(secs)} sonra dönecek")
+            return self._schedule(secs, "Avda")
+        if st == HB_COOLDOWN:
+            return self._schedule(30, "Cooldown")
+        if st == HB_NO_REPLY:
+            self._log("OwO cevap vermedi, tekrar denenecek", "WARN")
+            return self._schedule(60 * self.app._hb_retry_min(), "Cevap yok")
+
+        if st == HB_CLAIMED:
+            self._on_claim(info)
+            time.sleep(self.app._random_delay({}, 4))
+            if self.app.hb_upgrade_var.get():
+                self._upgrade()
+                time.sleep(self.app._random_delay({}, 4))
+
+        self.start_hunt()
+
+    def start_hunt(self, password: str = ""):
+        amount = self.app._hb_amount()
+        cmd = f"hb {amount}" + (f" {password}" if password else "")
+        self._set_state(f"Ava gönderiliyor ({amount} cowoncy)...")
+        info = self._query(cmd)
+        st = info["state"]
+
+        if st in (HB_STARTED, HB_HUNTING):
+            STATS["huntbot_count"] += 1
+            STATS["huntbot_spent"] += info.get("spent") or amount
+            secs = info["seconds"] or 60 * self.app._hb_retry_min()
+            msg = f"Ava gönderildi: {amount} cowoncy, dönüş {self._fmt(secs)}"
+            self._log(msg)
+            self.app.webhook.notify_huntbot(msg, self.channel_id)
+            return self._schedule(secs, "Avda")
+        if st == HB_PASSWORD:
+            return self._on_password()
+        if st == HB_NO_FUNDS:
+            self._log(f"Yetersiz cowoncy ({amount})", "WARN")
+            self.app.webhook.notify_funds_low(f"HuntBot için {amount} cowoncy yok")
+            return self._schedule(60 * max(10, self.app._hb_retry_min()), "Yetersiz bakiye")
+        if st == HB_COOLDOWN:
+            return self._schedule(30, "Cooldown")
+        self._log(f"Beklenmeyen cevap ({st}): {info.get('text', '')[:80]!r}", "WARN")
+        self._schedule(60 * self.app._hb_retry_min(), "Belirsiz cevap")
+
+    def _on_claim(self, info: dict):
+        STATS["huntbot_claims"] += 1
+        STATS["huntbot_animals"] += info.get("animals", 0)
+        STATS["huntbot_essence"] += info.get("essence", 0)
+        self.last_essence = info.get("essence", 0)
+        msg = (f"HuntBot döndü: {info.get('animals', 0)} hayvan, "
+               f"{info.get('essence', 0)} essence")
+        self._log(msg)
+        self.app.webhook.notify_huntbot(msg, self.channel_id)
+
+    def _upgrade(self):
+        trait = self.app.hb_trait.get() or "efficiency"
+        self._set_state(f"Upgrade: {trait}")
+        self.app._send(self.channel_id, f"upgrade {trait} all")
+        STATS["huntbot_upgrades"] += 1
+        self._log(f"Essence → {trait} upgrade gönderildi")
+
+    def _on_password(self):
+        self.paused = True
+        self._log("HuntBot ŞİFRE istiyor — HuntBot duraklatıldı, manuel gir!", "ERROR")
+        self._set_state("🔑 ŞİFRE GEREKLİ — HUNTBOT sekmesinden gir")
+        self.app.webhook.notify_huntbot_password(self.channel_id)
+        self.app.after(0, lambda: self.app.set_status(
+            "🔑  HuntBot şifre istiyor — HUNTBOT sekmesine git", YELLOW))
+
+    def submit_password(self, password: str):
+        """Kullanıcının elle girdiği şifre ile avı başlatır."""
+        with self._lock:
+            self.paused = False
+            try:
+                self.start_hunt(password)
+            except Exception as e:
+                STATS["error_count"] += 1
+                self._log(f"Şifreli başlatma hatası: {e}", "ERROR")
+                self._schedule(60, "Hata")
+
+    @staticmethod
+    def _fmt(secs: int) -> str:
+        h, rem = divmod(int(secs), 3600)
+        m = rem // 60
+        return f"{h}s {m}dk" if h else f"{m}dk"
+
+
+# ════════════════════════════════════════════════
 # CHANNEL CONFIG
 # ════════════════════════════════════════════════
 class ChannelConfig:
@@ -254,6 +569,7 @@ class OwoTool(tk.Tk):
         self._running = False
         self._pause_all = False
         self._threads = []
+        self.hb_manager: HuntBotManager = None
 
         # Feature toggles
         self.feat_hunt       = tk.BooleanVar(value=True)
@@ -311,6 +627,7 @@ class OwoTool(tk.Tk):
         self._tab_config(nb)
         self._tab_features(nb)
         self._tab_channels(nb)
+        self._tab_huntbot(nb)
         self._tab_stats(nb)
         self._tab_log(nb)
         self._tab_captcha(nb)
@@ -507,7 +824,7 @@ class OwoTool(tk.Tk):
         features_right = [
             ("🪙  Auto CoinFlip",   self.feat_coinflip,   "owo coinflip  |  Para atar"),
             ("🍪  Auto Cookie",     self.feat_cookie,     "owo cookie  |  Cookie verir"),
-            ("🤖  Auto HuntBot",    self.feat_huntbot,    "owo huntbot  |  HuntBot satın alır/başlatır"),
+            ("🤖  Auto HuntBot",    self.feat_huntbot,    "owo hb  |  Akıllı HuntBot döngüsü"),
             ("💎  Auto Use Gems",   self.feat_gems,       "owo gem use  |  Gem kullanır"),
             ("📦  Auto Lootbox",    self.feat_lootbox,    "owo lootbox open  |  Kutu açar"),
             ("🔰  Anti-Detection",  self.feat_anti_detect,"Random delay & typo simulation"),
@@ -617,6 +934,148 @@ class OwoTool(tk.Tk):
             self.ch_cfg.remove(cid)
             self.ch_tree.delete(item)
             self.logger.log("CHANNEL", f"Kanal kaldırıldı: {cid}")
+
+
+    # ─── TAB: HUNTBOT ──────────────────────────────────────────────────────
+    def _tab_huntbot(self, nb):
+        f = tk.Frame(nb, bg=BG)
+        nb.add(f, text="  🤖 HUNTBOT  ")
+
+        tk.Label(f, text="AKILLI HUNTBOT", bg=BG, fg=BLUE,
+                 font=("Consolas", 14, "bold")).pack(pady=(14, 2))
+        tk.Label(f, text="Dönüş süresini okur, zamanı gelince toplar, upgrade eder ve yeniden ava gönderir.",
+                 bg=BG, fg=SUBTEXT, font=("Consolas", 9)).pack(pady=(0, 8))
+
+        # Ayarlar
+        sf = self._lf(f, "HuntBot Ayarları", BLUE)
+        sf.pack(fill="x", padx=16, pady=4)
+        r1 = tk.Frame(sf, bg=BG)
+        r1.pack(fill="x", padx=8, pady=6)
+        tk.Label(r1, text="Cowoncy Miktarı:", bg=BG, fg=SUBTEXT, font=("Consolas", 10)).pack(side="left", padx=4)
+        self.hb_amount_entry = self._entry(r1, width=10, default="1000")
+        self.hb_amount_entry.pack(side="left", padx=4)
+        tk.Label(r1, text="Kanal ID (boş = ilk kanal):", bg=BG, fg=SUBTEXT, font=("Consolas", 10)).pack(side="left", padx=12)
+        self.hb_channel_entry = self._entry(r1, width=22)
+        self.hb_channel_entry.pack(side="left", padx=4)
+        tk.Label(r1, text="Tekrar Dene (dk):", bg=BG, fg=SUBTEXT, font=("Consolas", 10)).pack(side="left", padx=12)
+        self.hb_retry_entry = self._entry(r1, width=5, default="5")
+        self.hb_retry_entry.pack(side="left", padx=4)
+
+        r2 = tk.Frame(sf, bg=BG)
+        r2.pack(fill="x", padx=8, pady=(0, 6))
+        self.hb_upgrade_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(r2, text="Dönüşte essence ile otomatik upgrade", variable=self.hb_upgrade_var,
+                       bg=BG, fg=TEXT, selectcolor=BG3, activebackground=BG,
+                       font=("Consolas", 10)).pack(side="left", padx=4)
+        tk.Label(r2, text="Trait:", bg=BG, fg=SUBTEXT, font=("Consolas", 10)).pack(side="left", padx=12)
+        self.hb_trait = ttk.Combobox(r2, values=HB_TRAITS, state="readonly", width=12, font=("Consolas", 9))
+        self.hb_trait.current(0)
+        self.hb_trait.pack(side="left", padx=4)
+
+        # Durum
+        stf = self._lf(f, "Durum", GREEN)
+        stf.pack(fill="x", padx=16, pady=4)
+        self.hb_state_var = tk.StringVar(value="⚫  Bot çalışmıyor")
+        tk.Label(stf, textvariable=self.hb_state_var, bg=BG, fg=GREEN,
+                 font=("Consolas", 11, "bold"), anchor="w").pack(fill="x", padx=10, pady=(6, 2))
+        self.hb_eta_var = tk.StringVar(value="")
+        tk.Label(stf, textvariable=self.hb_eta_var, bg=BG, fg=YELLOW,
+                 font=("Consolas", 10), anchor="w").pack(fill="x", padx=10, pady=(0, 2))
+        self.hb_stats_var = tk.StringVar(value="")
+        tk.Label(stf, textvariable=self.hb_stats_var, bg=BG, fg=SUBTEXT,
+                 font=("Consolas", 9), anchor="w").pack(fill="x", padx=10, pady=(0, 6))
+        br = tk.Frame(stf, bg=BG)
+        br.pack(fill="x", padx=8, pady=(0, 8))
+        self._btn(br, "🔄 Şimdi Kontrol Et", self._hb_check_now, color=ACCENT, width=18).pack(side="left", padx=4)
+        self._btn(br, "⏸ Duraklat / Devam", self._hb_toggle_pause, color=YELLOW, width=18).pack(side="left", padx=4)
+
+        # Şifre
+        pf = self._lf(f, "HuntBot Şifresi (manuel)", RED)
+        pf.pack(fill="x", padx=16, pady=4)
+        tk.Label(pf, text="OwO şifre isterse HuntBot durur. Discord'daki şifreyi buraya yazıp gönder.",
+                 bg=BG, fg=SUBTEXT, font=("Consolas", 9)).pack(anchor="w", padx=10, pady=(6, 2))
+        pr = tk.Frame(pf, bg=BG)
+        pr.pack(fill="x", padx=8, pady=(0, 8))
+        self.hb_pw_entry = self._entry(pr, width=16)
+        self.hb_pw_entry.pack(side="left", padx=4)
+        self._btn(pr, "🔑 Şifre ile Başlat", self._hb_submit_password, color=GREEN, width=18).pack(side="left", padx=6)
+
+        self._hb_tick()
+
+    def _hb_channel_id(self) -> str:
+        cid = self.hb_channel_entry.get().strip() if hasattr(self, "hb_channel_entry") else ""
+        if cid:
+            return cid
+        for c in self.ch_cfg.channels:
+            if c.get("enabled", True):
+                return c["id"]
+        return ""
+
+    def _hb_amount(self) -> int:
+        try:
+            return max(1, int(self.hb_amount_entry.get().replace(",", "").strip()))
+        except Exception:
+            return 1000
+
+    def _hb_retry_min(self) -> float:
+        try:
+            return max(1.0, float(self.hb_retry_entry.get().strip()))
+        except Exception:
+            return 5.0
+
+    def _hb_refresh_ui(self):
+        if not hasattr(self, "hb_state_var"):
+            return
+        mgr = self.hb_manager
+        if not mgr or not self._running:
+            self.hb_state_var.set("⚫  Bot çalışmıyor")
+            self.hb_eta_var.set("")
+        else:
+            prefix = "⏸ " if mgr.paused else "🤖 "
+            self.hb_state_var.set(f"{prefix}[{mgr.channel_id}] {mgr.state}")
+            left = int(mgr.next_at - time.time())
+            if mgr.paused:
+                self.hb_eta_var.set("Duraklatıldı")
+            elif left > 0:
+                h, rem = divmod(left, 3600)
+                m, s = divmod(rem, 60)
+                self.hb_eta_var.set(f"⏳ Sonraki kontrol: {h:02d}:{m:02d}:{s:02d}")
+            else:
+                self.hb_eta_var.set("⏳ Şimdi")
+        self.hb_stats_var.set(
+            f"Gönderim: {STATS['huntbot_count']}  |  Toplama: {STATS['huntbot_claims']}  |  "
+            f"Hayvan: {STATS['huntbot_animals']}  |  Essence: {STATS['huntbot_essence']}  |  "
+            f"Harcanan: {STATS['huntbot_spent']}  |  Upgrade: {STATS['huntbot_upgrades']}"
+        )
+
+    def _hb_tick(self):
+        self._hb_refresh_ui()
+        self.after(1000, self._hb_tick)
+
+    def _hb_check_now(self):
+        if self.hb_manager and self._running:
+            self.hb_manager.next_at = 0
+            self.logger.log("HUNTBOT", "Manuel kontrol istendi")
+
+    def _hb_toggle_pause(self):
+        mgr = self.hb_manager
+        if not mgr:
+            return
+        mgr.paused = not mgr.paused
+        self.logger.log("HUNTBOT", "Duraklatıldı" if mgr.paused else "Devam ediyor",
+                        "WARN" if mgr.paused else "INFO")
+        self._hb_refresh_ui()
+
+    def _hb_submit_password(self):
+        pw = self.hb_pw_entry.get().strip()
+        if not pw:
+            return
+        if not (self.hb_manager and self._running):
+            messagebox.showerror("Hata", "Önce botu başlat!")
+            return
+        self.hb_pw_entry.delete(0, "end")
+        self.logger.log("HUNTBOT", "Şifre ile başlatılıyor...")
+        threading.Thread(target=self.hb_manager.submit_password, args=(pw,), daemon=True).start()
 
 
     # ─── TAB: STATS ────────────────────────────────────────────────────────
@@ -834,6 +1293,8 @@ class OwoTool(tk.Tk):
 
     def _resume_after_captcha(self):
         self._pause_all = False
+        for c in self.ch_cfg.channels:
+            c["captcha_paused"] = False
         self.captcha_status_var.set("✅  Manuel devam — Bot yeniden başladı")
         self.logger.log("CAPTCHA", "Manuel devam — bot yeniden başlatıldı", "WARN")
         self._log_write(self.captcha_log, "[RESUMED] Kullanıcı manuel devam etti")
@@ -946,6 +1407,13 @@ class OwoTool(tk.Tk):
             t.start()
             self._threads.append(t)
 
+        hb_ch = self._hb_channel_id()
+        if hb_ch:
+            self.hb_manager = HuntBotManager(self, hb_ch)
+            t = threading.Thread(target=self.hb_manager.run, daemon=True)
+            t.start()
+            self._threads.append(t)
+
     def _stop_bot(self):
         self._running = False
         self._threads.clear()
@@ -971,7 +1439,6 @@ class OwoTool(tk.Tk):
         pray_cycle  = 0
         sell_cycle  = 0
         daily_done  = False
-        huntbot_cycle = 0
 
         self.logger.log("WORKER", f"[{channel_id}] Worker başladı")
 
@@ -1024,12 +1491,7 @@ class OwoTool(tk.Tk):
                     STATS["sell_count"] += 1
                     time.sleep(self._random_delay(ch, self.sell_delay.get()))
 
-                # ─── HUNTBOT ─────────────────────────────────
-                if self.feat_huntbot.get() and hunt_cycle % 30 == 0:
-                    self._do_huntbot(channel_id)
-                    huntbot_cycle += 1
-                    STATS["huntbot_count"] += 1
-                    time.sleep(self._random_delay(ch, 8))
+                # HuntBot ayrı thread'de (HuntBotManager) çalışır
 
                 # ─── SLOT ────────────────────────────────────
                 if self.feat_slot.get() and hunt_cycle % 15 == 0:
@@ -1140,12 +1602,6 @@ class OwoTool(tk.Tk):
         else:
             self._send(channel_id, "cookie")
 
-    def _do_huntbot(self, channel_id: str):
-        self._send(channel_id, "huntbot")
-        self.logger.log("HUNTBOT", f"[{channel_id}] HuntBot komutu gönderildi")
-        self.webhook.notify_huntbot("owo huntbot komutu gönderildi", channel_id)
-        time.sleep(3)
-
     def _do_gems(self, channel_id: str):
         gem = self.gem_type.get() if hasattr(self, "gem_type") else "all"
         self._send(channel_id, f"gem use {gem}")
@@ -1218,6 +1674,13 @@ class OwoTool(tk.Tk):
                 "anti_detect": self.feat_anti_detect.get(),
             },
             "channels": self.ch_cfg.channels,
+            "huntbot": {
+                "amount":    self.hb_amount_entry.get(),
+                "channel":   self.hb_channel_entry.get(),
+                "retry_min": self.hb_retry_entry.get(),
+                "upgrade":   self.hb_upgrade_var.get(),
+                "trait":     self.hb_trait.get(),
+            },
             "hunt_delay":   self.hunt_delay.get(),
             "battle_delay": self.battle_delay.get(),
             "pray_delay":   self.pray_delay.get(),
@@ -1266,6 +1729,14 @@ class OwoTool(tk.Tk):
         self.feat_gems.set(feats.get("gems", True))
         self.feat_lootbox.set(feats.get("lootbox", True))
         self.feat_anti_detect.set(feats.get("anti_detect", True))
+
+        hb = cfg.get("huntbot", {})
+        se(self.hb_amount_entry,  str(hb.get("amount", "1000")))
+        se(self.hb_channel_entry, str(hb.get("channel", "")))
+        se(self.hb_retry_entry,   str(hb.get("retry_min", "5")))
+        self.hb_upgrade_var.set(hb.get("upgrade", False))
+        if hb.get("trait") in HB_TRAITS:
+            self.hb_trait.set(hb["trait"])
 
         self.hunt_delay.set(cfg.get("hunt_delay", 6))
         self.battle_delay.set(cfg.get("battle_delay", 20))
